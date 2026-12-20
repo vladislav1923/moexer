@@ -103,11 +103,17 @@ def _collect_entries(table: Any, header_row: int, ticker_col: int) -> list[tuple
     entries: list[tuple[int, str]] = []
     for row in range(header_row + 1, table.num_rows):
         raw = table.cell(row, ticker_col).value
-        if raw is None:
-            break
-        ticker = str(raw).strip()
+        ticker = str(raw).strip() if raw is not None else ""
         if not ticker:
-            break
+            # Section headings (e.g. "Float", "Fixed") have no ticker, but the
+            # rows below them are still part of the same Portfolio block.
+            row_values = [table.cell(row, col).value for col in range(table.num_cols)]
+            if all(
+                value is None or (isinstance(value, str) and not value.strip())
+                for value in row_values
+            ):
+                break
+            continue
         entries.append((row, ticker.upper()))
     return entries
 
@@ -218,11 +224,39 @@ def _parse_marketdata(payload: Any) -> dict[str, list[tuple[str, float]]]:
     return result
 
 
-def _preferred_price(candidates: list[tuple[str, float]]) -> float:
+def _preferred_price(
+    candidates: list[tuple[str, float]], preferred_board: str = "TQBR"
+) -> float:
     for board, price in candidates:
-        if board == "TQBR":
+        if board == preferred_board:
             return price
     return candidates[0][1]
+
+
+def _parse_facevalues(payload: Any) -> dict[str, float]:
+    """Map SECID -> face value from an ISS securities payload."""
+    section = (payload or {}).get("securities") or {}
+    columns = section.get("columns") or []
+    rows = section.get("data") or []
+    index = {name: i for i, name in enumerate(columns)}
+    if not rows or "SECID" not in index or "FACEVALUE" not in index:
+        return {}
+
+    result: dict[str, float] = {}
+    for row in rows:
+        ticker = str(row[index["SECID"]]).strip().upper()
+        try:
+            facevalue = float(row[index["FACEVALUE"]])
+        except (TypeError, ValueError):
+            continue
+        if facevalue > 0:
+            result[ticker] = facevalue
+    return result
+
+
+def _bond_price_rub(percent_price: float, facevalue: float) -> float:
+    """Convert a bond price quoted as % of face value into rubles."""
+    return percent_price * facevalue / 100.0
 
 
 class MoexApiError(RuntimeError):
@@ -245,6 +279,34 @@ def _request_marketdata(url: str) -> dict[str, list[tuple[str, float]]]:
     return _parse_marketdata(payload)
 
 
+def _request_bond_marketdata(
+    url: str,
+) -> tuple[dict[str, list[tuple[str, float]]], dict[str, float]]:
+    """Fetch bond market data together with face values."""
+    try:
+        payload = _fetch_json(url)
+    except Exception as exc:
+        raise MoexApiError(f"MOEX API request failed: {exc}") from exc
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("marketdata"), dict):
+        raise MoexApiError("MOEX API returned an unexpected response")
+    section = payload["marketdata"]
+    if not isinstance(section.get("columns"), list) or not isinstance(
+        section.get("data"), list
+    ):
+        raise MoexApiError("MOEX API returned malformed marketdata")
+    return _parse_marketdata(payload), _parse_facevalues(payload)
+
+
+def _bond_url(path: str, columns: str) -> str:
+    return (
+        f"{MOEX_BASE}/iss/engines/stock/markets/bonds/{path}"
+        f"?iss.meta=off&iss.only=marketdata,securities"
+        f"&marketdata.columns={columns}"
+        f"&securities.columns=SECID,FACEVALUE"
+    )
+
+
 def fetch_moex_prices(tickers: list[str]) -> tuple[dict[str, float], list[str]]:
     """Fetch prices for tickers from MOEX ISS. Returns (prices, unresolved)."""
     unique = list(dict.fromkeys(tickers))
@@ -252,30 +314,60 @@ def fetch_moex_prices(tickers: list[str]) -> tuple[dict[str, float], list[str]]:
     if not unique:
         return prices, []
 
-    columns = "SECID,LAST,MARKETPRICE"
-    url = (
+    columns = "SECID,BOARDID,LAST,MARKETPRICE"
+    shares_url = (
         f"{MOEX_BASE}/iss/engines/stock/markets/shares/boards/TQBR/securities.json"
         f"?iss.meta=off&iss.only=marketdata&marketdata.columns={columns}"
     )
-    bulk = _request_marketdata(url)
+    bulk = _request_marketdata(shares_url)
 
     missing: list[str] = []
     for ticker in unique:
         if ticker in bulk and bulk[ticker]:
-            prices[ticker] = _preferred_price(bulk[ticker])
+            prices[ticker] = _preferred_price(bulk[ticker], "TQBR")
         else:
             missing.append(ticker)
 
+    # Bonds are quoted in percent of their face value. Fetch them in one bulk
+    # request and convert to rubles, which is what the Numbers table stores.
+    if missing:
+        bonds_bulk, facevalues = _request_bond_marketdata(
+            _bond_url("boards/TQCB/securities.json", columns)
+        )
+        still_missing: list[str] = []
+        for ticker in missing:
+            if (
+                ticker in bonds_bulk
+                and bonds_bulk[ticker]
+                and ticker in facevalues
+            ):
+                prices[ticker] = _bond_price_rub(
+                    _preferred_price(bonds_bulk[ticker], "TQCB"),
+                    facevalues[ticker],
+                )
+            else:
+                still_missing.append(ticker)
+        missing = still_missing
+
     unresolved: list[str] = []
     for ticker in missing:
-        fallback_url = (
+        shares_fallback_url = (
             f"{MOEX_BASE}/iss/engines/stock/markets/shares/securities/{ticker}.json"
             f"?iss.meta=off&iss.only=marketdata"
-            f"&marketdata.columns=SECID,BOARDID,LAST,MARKETPRICE"
+            f"&marketdata.columns={columns}"
         )
-        found = _request_marketdata(fallback_url)
+        found = _request_marketdata(shares_fallback_url)
         if ticker in found and found[ticker]:
-            prices[ticker] = _preferred_price(found[ticker])
+            prices[ticker] = _preferred_price(found[ticker], "TQBR")
+            continue
+
+        bonds_fallback_url = _bond_url(f"securities/{ticker}.json", columns)
+        found_bonds, facevalues = _request_bond_marketdata(bonds_fallback_url)
+        if ticker in found_bonds and found_bonds[ticker] and ticker in facevalues:
+            prices[ticker] = _bond_price_rub(
+                _preferred_price(found_bonds[ticker], "TQCB"),
+                facevalues[ticker],
+            )
         else:
             unresolved.append(ticker)
 

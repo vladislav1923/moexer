@@ -88,6 +88,31 @@ def test_find_portfolio_block_as_separate_table():
     assert block.price_col == 1
 
 
+def test_find_portfolio_block_skips_section_headings():
+    rows = [
+        [None, "Portfolio", None, None],
+        [None, "Company", "Ticker", "Price, ₽"],
+        [None, "Float", None, None],
+        [None, "Bond A", "RU0000000001", 1000.0],
+        [None, "Fixed", None, None],
+        [None, "Bond B", "RU0000000002", 1001.0],
+        [None, None, None, None],
+        [None, "Not in portfolio", "GAZP", 100.0],
+    ]
+    table = FakeTable(rows, name="Float And Fix")
+    doc = FakeDocument([FakeSheet("Sheet 1", [table])])
+
+    block = up.find_portfolio_block(doc)
+
+    assert block.header_row == 1
+    assert block.ticker_col == 2
+    assert block.price_col == 3
+    assert block.entries == [
+        (3, "RU0000000001"),
+        (5, "RU0000000002"),
+    ]
+
+
 def test_find_portfolio_block_not_found():
     table = FakeTable([["Company", "Ticker"]], name="Other")
     doc = FakeDocument([FakeSheet("Sheet 1", [table])])
@@ -175,6 +200,72 @@ def test_fetch_moex_prices_with_fallback():
 
     assert prices == {"GAZP": 90.1, "MTSS": 250.5}
     assert unresolved == ["NOPE"]
+
+
+def test_fetch_moex_prices_bonds_converted_to_rubles():
+    def fake_fetch(url):
+        if "boards/TQBR" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                    "data": [],
+                }
+            }
+        if "boards/TQCB" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                    "data": [["RU000A107W55", "TQCB", 99.82, 99.87]],
+                },
+                "securities": {
+                    "columns": ["SECID", "FACEVALUE"],
+                    "data": [["RU000A107W55", 1000]],
+                },
+            }
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = up.fetch_moex_prices(["RU000A107W55"])
+
+    assert unresolved == []
+    assert prices == {"RU000A107W55": pytest.approx(998.2)}
+
+
+def test_fetch_moex_prices_bond_fallback():
+    def fake_fetch(url):
+        if "boards/TQBR" in url or "/shares/securities/" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                    "data": [],
+                }
+            }
+        if "boards/TQCB" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                    "data": [],
+                },
+                "securities": {"columns": ["SECID", "FACEVALUE"], "data": []},
+            }
+        if "/bonds/securities/RU000A10FEB7.json" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                    "data": [["RU000A10FEB7", "TQCB", 99.01, 99.36]],
+                },
+                "securities": {
+                    "columns": ["SECID", "FACEVALUE"],
+                    "data": [["RU000A10FEB7", 1000]],
+                },
+            }
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = up.fetch_moex_prices(["RU000A10FEB7"])
+
+    assert unresolved == []
+    assert prices == {"RU000A10FEB7": pytest.approx(990.1)}
 
 
 def test_fetch_moex_prices_api_error():
