@@ -990,7 +990,9 @@ def main() -> int:
         for row, ticker in block.entries:
             old_raw = block.table.cell(row, block.price_col).value
             old = float(old_raw) if isinstance(old_raw, (int, float)) else None
-            new_price = prices[ticker]
+            # Round away binary floating-point noise: Numbers stores at most
+            # 15 significant digits and numbers-parser warns when more are passed.
+            new_price = round(prices[ticker], 6)
             plan.updates.append((row, ticker, new_price, old))
             plan.expected.append((row, block.price_col, new_price))
 
