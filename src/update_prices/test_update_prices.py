@@ -153,6 +153,19 @@ def test_load_config_errors_and_resolution(tmp_path):
     assert up.load_config(config) == [tmp_path / "port.numbers"]
 
 
+def test_close_in_numbers_matches_by_full_path():
+    path = Path("/Users/example/Docs/Club 100.numbers")
+
+    with mock.patch.object(up.subprocess, "run") as run:
+        run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+        up.close_in_numbers(path)
+
+    args = run.call_args[0][0]
+    assert args[0] == "osascript"
+    assert "POSIX path of (file of d as alias)" in args[2]
+    assert args[-1] == str(path)
+
+
 def test_parse_marketdata_and_preferred_price():
     payload = {
         "marketdata": {

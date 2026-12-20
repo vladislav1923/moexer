@@ -407,15 +407,22 @@ def close_in_numbers(path: Path) -> None:
     """Close the matching document in Apple Numbers, saving pending changes."""
     script = """
 on run argv
-    set targetName to item 1 of argv
+    set targetPath to item 1 of argv
     tell application "Numbers"
-        close every document whose name is targetName saving yes
+        repeat with d in documents
+            try
+                if (POSIX path of (file of d as alias)) is targetPath then
+                    close d saving yes
+                    exit repeat
+                end if
+            end try
+        end repeat
     end tell
 end run
 """
     try:
         result = subprocess.run(
-            ["osascript", "-e", script, path.name],
+            ["osascript", "-e", script, str(path)],
             capture_output=True,
             text=True,
             timeout=30,
