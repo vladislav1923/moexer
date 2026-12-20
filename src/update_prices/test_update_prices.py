@@ -478,6 +478,33 @@ def test_main_updates_file(tmp_path):
     ]
 
 
+def test_main_rounds_price_to_two_decimals(tmp_path):
+    target = tmp_path / "port.numbers"
+    make_fixture(target)
+    config = tmp_path / "portfolios.json"
+    config.write_text('["port.numbers"]', encoding="utf-8")
+
+    def fake_fetch(url):
+        return {
+            "marketdata": {
+                "columns": ["SECID", "LAST", "MARKETPRICE"],
+                "data": [["GAZP", 123.456, 120.0]],
+            }
+        }
+
+    with (
+        mock.patch.object(up, "DEFAULT_CONFIG", config),
+        mock.patch.object(up, "choose_files", side_effect=lambda files: files),
+        mock.patch.object(up, "ensure_file_closed"),
+        mock.patch.object(up, "_fetch_json", side_effect=fake_fetch),
+    ):
+        assert up.main() == 0
+
+    doc = up.open_document(target)
+    block = up.find_portfolio_block(doc)
+    assert block.table.cell(1, 1).value == pytest.approx(123.46)
+
+
 def test_main_api_error_does_not_modify_file(tmp_path):
     target = tmp_path / "port.numbers"
     make_fixture(target)
