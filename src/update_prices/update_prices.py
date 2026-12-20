@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import questionary
+import truststore
 from numbers_parser import Document
 from numbers_parser.containers import ObjectStore
 
@@ -39,7 +40,10 @@ USER_AGENT = "moexer/0.1"
 
 
 def _make_ssl_context() -> ssl.SSLContext:
-    context = ssl.create_default_context()
+    # Use the operating system trust store, so installing the certificate into
+    # the system keychain/store is enough. An optional local certificate file
+    # (gitignored) can be used instead without touching system settings.
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if MOEX_CA_BUNDLE.is_file():
         context.load_verify_locations(cafile=str(MOEX_CA_BUNDLE))
     return context

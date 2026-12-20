@@ -50,4 +50,43 @@ make test
 
 ## Примечание про сертификат
 
-В проекте лежит корневой сертификат `certs/russian_trusted_root_ca.crt` (Russian Trusted Root CA, официальный сертификат Минцифры), который используется для проверки HTTPS-соединения с `iss.moex.com`. Поэтому запросы идут по HTTPS без предупреждений. Если проверка TLS всё же не пройдёт, скрипт выведет предупреждение и повторит запрос по HTTP.
+`iss.moex.com` использует сертификат, цепочка которого ведёт к **Russian Trusted Root CA** (Минцифры). macOS по умолчанию этому корневому сертификату не доверяет. Скрипт использует системное хранилище доверенных сертификатов (через `truststore`), поэтому сертификат не хранится в репозитории.
+
+Есть два варианта настроить HTTPS:
+
+### 1. Установить сертификат в систему (рекомендуется)
+
+Скачайте официальный корневой сертификат:
+
+```bash
+curl -fsSL -o ~/Downloads/russian_trusted_root_ca.crt \
+  https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
+```
+
+Проверьте отпечаток (должен совпасть):
+
+```bash
+openssl x509 -in ~/Downloads/russian_trusted_root_ca.crt -noout -fingerprint -sha256
+# SHA256 Fingerprint=D2:6D:2D:02:31:B7:C3:9F:92:CC:73:85:12:BA:54:10:35:19:E4:40:5D:68:B5:BD:70:3E:97:88:CA:8E:CF:31
+```
+
+Установите его в системный keychain macOS:
+
+```bash
+sudo security add-trusted-cert -d -r trustRoot \
+  -k /Library/Keychains/System.keychain ~/Downloads/russian_trusted_root_ca.crt
+```
+
+После этого локальный файл в проекте не нужен — скрипт будет доверять сертификату через системное хранилище.
+
+### 2. Положить локальный файл в проект
+
+Файл `certs/russian_trusted_root_ca.crt` добавлен в `.gitignore` и не попадает в репозиторий. Если положить сертификат туда, скрипт подхватит его автоматически:
+
+```bash
+mkdir -p certs
+curl -fsSL -o certs/russian_trusted_root_ca.crt \
+  https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
+```
+
+Если сертификат не установлен в систему и локальный файл отсутствует, проверка HTTPS не пройдёт: скрипт выведет предупреждение и повторит запрос по HTTP.
