@@ -201,6 +201,8 @@ def test_fetch_moex_prices_with_fallback():
                     "data": [["MTSS", "TQBR", 250.5, 251.0]],
                 }
             }
+        if "spbexchange.ru" in url:
+            return {"content": []}
         return {
             "marketdata": {
                 "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
@@ -315,6 +317,112 @@ def test_fetch_moex_prices_bond_fallback():
 
     assert unresolved == []
     assert prices == {"RU000A10FEB7": pytest.approx(990.1)}
+
+
+def test_fetch_spb_prices_bonds_converted_to_rubles():
+    def fake_fetch(url):
+        if "/listing/v1/instruments/ru/list" in url:
+            return {
+                "content": [
+                    {
+                        "idSecurities": 10660,
+                        "srtsCode": "SIBN6P1",
+                        "sisinCode": "RU000A10C1S1",
+                        "instrumentCategory": "Облигации биржевые",
+                        "instrumentKind": "Облигации",
+                    },
+                    {
+                        "idSecurities": 10689,
+                        "srtsCode": "SIBN6P2",
+                        "sisinCode": "RU000A10C6G5",
+                        "instrumentCategory": "Облигации биржевые",
+                        "instrumentKind": "Облигации",
+                    },
+                ]
+            }
+        if url.endswith("/reader/marketdata/default/rus"):
+            return [
+                {
+                    "srtsCode": "SIBN6P1",
+                    "currentPrice": "98,05",
+                    "currPrice": "RUB",
+                },
+                {
+                    "srtsCode": "SIBN6P2",
+                    "currentPrice": "99,3",
+                    "currPrice": "RUB",
+                },
+            ]
+        if "/listing/v1/security/cardBond/ru/10660" in url:
+            return {
+                "sfaceValue": "100",
+                "sfaceValueCurrency": "EUR",
+                "scurrencyKotir": "% от номинальной стоимости",
+            }
+        if "/listing/v1/security/cardBond/ru/10689" in url:
+            return {
+                "sfaceValue": "1000",
+                "sfaceValueCurrency": "CNY",
+                "scurrencyKotir": "% от номинальной стоимости",
+            }
+        if "/currency/markets/selt/boards/CETS/" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "LAST", "MARKETPRICE"],
+                    "data": [
+                        ["EUR_RUB__TOM", 89.38, 89.4],
+                        ["CNYRUB_TOM", 12.37, 12.38],
+                    ],
+                }
+            }
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = up.fetch_spb_prices(
+            ["RU000A10C1S1", "RU000A10C6G5"]
+        )
+
+    assert unresolved == []
+    assert prices["RU000A10C1S1"] == pytest.approx(98.05 * 100 * 89.38 / 100)
+    assert prices["RU000A10C6G5"] == pytest.approx(99.3 * 1000 * 12.37 / 100)
+
+
+def test_fetch_spb_prices_matches_ticker_code():
+    def fake_fetch(url):
+        if "/listing/v1/instruments/ru/list" in url:
+            return {
+                "content": [
+                    {
+                        "idSecurities": 1,
+                        "srtsCode": "SIBN6P1",
+                        "sisinCode": "RU000A10C1S1",
+                        "instrumentCategory": "Облигации биржевые",
+                    }
+                ]
+            }
+        if url.endswith("/reader/marketdata/default/rus"):
+            return [
+                {"srtsCode": "SIBN6P1", "currentPrice": "98,05", "currPrice": "RUB"}
+            ]
+        if "/listing/v1/security/cardBond/ru/1" in url:
+            return {
+                "sfaceValue": "100",
+                "sfaceValueCurrency": "RUB",
+                "scurrencyKotir": "% от номинальной стоимости",
+            }
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = up.fetch_spb_prices(["SIBN6P1"])
+
+    assert unresolved == []
+    assert prices == {"SIBN6P1": pytest.approx(98.05)}
+
+
+def test_fetch_spb_prices_api_error():
+    with mock.patch.object(up, "_fetch_json", side_effect=RuntimeError("network")):
+        with pytest.raises(up.MoexApiError):
+            up.fetch_spb_prices(["SIBN6P1"])
 
 
 def test_fetch_moex_prices_api_error():
