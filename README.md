@@ -1,5 +1,7 @@
 # moexer
 
+[![Tests](https://github.com/vladislav1923/moexer/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/vladislav1923/moexer/actions/workflows/tests.yml)
+
 Обновляет колонку `Price` в блоке `Portfolio` файла Apple Numbers ценами с Московской биржи (ISS API).
 
 ## Что делает
