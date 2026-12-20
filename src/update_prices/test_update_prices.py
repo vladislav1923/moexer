@@ -244,6 +244,42 @@ def test_fetch_moex_prices_bonds_converted_to_rubles():
     assert prices == {"RU000A107W55": pytest.approx(998.2)}
 
 
+def test_fetch_moex_prices_currency_bond_converted_via_fx():
+    def fake_fetch(url):
+        if "boards/TQBR" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                    "data": [],
+                }
+            }
+        if "boards/TQCB" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                    "data": [["RU000A10B347", "TQCB", 100.0, 99.0]],
+                },
+                "securities": {
+                    "columns": ["SECID", "FACEVALUE", "FACEUNIT"],
+                    "data": [["RU000A10B347", 400, "CNY"]],
+                },
+            }
+        if "/currency/markets/selt/boards/CETS/" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "LAST", "MARKETPRICE"],
+                    "data": [["CNYRUB_TOM", None, 12.5]],
+                }
+            }
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = up.fetch_moex_prices(["RU000A10B347"])
+
+    assert unresolved == []
+    assert prices == {"RU000A10B347": pytest.approx(5000.0)}
+
+
 def test_fetch_moex_prices_bond_fallback():
     def fake_fetch(url):
         if "boards/TQBR" in url or "/shares/securities/" in url:
