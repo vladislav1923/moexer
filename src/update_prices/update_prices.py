@@ -370,6 +370,8 @@ def ensure_file_closed(path: Path) -> None:
 
 def copy_extended_attributes(src: Path, dst: Path) -> None:
     """Copy macOS extended attributes (including FinderInfo) from src to dst."""
+    if sys.platform != "darwin":
+        return
     try:
         listed = subprocess.run(
             ["xattr", str(src)], capture_output=True, text=True, timeout=10
