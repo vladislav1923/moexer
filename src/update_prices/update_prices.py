@@ -1,0 +1,685 @@
+#!/usr/bin/env python3
+"""Update the Price column of the Portfolio block in Apple Numbers files.
+
+The script finds the Portfolio table/block, reads tickers from its Ticker
+column, fetches prices from the Moscow Exchange ISS API (TQBR board, LAST with
+a MARKETPRICE fallback) and writes the prices back into the Price column of the
+same block.
+
+Updates are all-or-nothing: if the config, any file, the API request or the
+verification fails, no files are modified. No backup files are created.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import questionary
+from numbers_parser import Document
+from numbers_parser.containers import ObjectStore
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = PROJECT_ROOT / "portfolios.json"
+MOEX_CA_BUNDLE = PROJECT_ROOT / "certs" / "russian_trusted_root_ca.crt"
+MOEX_BASE = "https://iss.moex.com"
+REQUEST_TIMEOUT = 30
+USER_AGENT = "moexer/0.1"
+
+
+def _make_ssl_context() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    if MOEX_CA_BUNDLE.is_file():
+        context.load_verify_locations(cafile=str(MOEX_CA_BUNDLE))
+    return context
+
+
+MOEX_SSL_CONTEXT = _make_ssl_context()
+
+
+@dataclass
+class PortfolioBlock:
+    table: Any
+    sheet_name: str
+    table_name: str
+    header_row: int
+    ticker_col: int
+    price_col: int
+    entries: list[tuple[int, str]]  # (row index, ticker)
+
+
+def open_document(path: Path) -> Document:
+    """Open a Numbers document without requiring the .numbers extension."""
+    if path.suffix == ".numbers":
+        return Document(path)
+
+    original_allowed_format = ObjectStore.allowed_format
+    ObjectStore.allowed_format = lambda self, extension: True
+    try:
+        return Document(path)
+    finally:
+        ObjectStore.allowed_format = original_allowed_format
+
+
+def _norm(value: Any) -> str:
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _find_header(table: Any, start_row: int, min_col: int = 0) -> tuple[int, int, int] | None:
+    """Return (header_row, ticker_col, price_col) at/after start_row."""
+    for row in range(start_row, table.num_rows):
+        ticker_col = None
+        price_col = None
+        for col in range(min_col, table.num_cols):
+            name = _norm(table.cell(row, col).value)
+            if name == "ticker":
+                ticker_col = col
+            elif ticker_col is not None and name and (
+                name.startswith("price") or name.startswith("цена")
+            ):
+                price_col = col
+                break
+        if ticker_col is not None and price_col is not None:
+            return row, ticker_col, price_col
+    return None
+
+
+def _collect_entries(table: Any, header_row: int, ticker_col: int) -> list[tuple[int, str]]:
+    entries: list[tuple[int, str]] = []
+    for row in range(header_row + 1, table.num_rows):
+        raw = table.cell(row, ticker_col).value
+        if raw is None:
+            break
+        ticker = str(raw).strip()
+        if not ticker:
+            break
+        entries.append((row, ticker.upper()))
+    return entries
+
+
+def find_portfolio_block(doc: Document) -> PortfolioBlock:
+    """Locate the Portfolio table or Portfolio section inside a table."""
+    blocks: list[PortfolioBlock] = []
+
+    for sheet in doc.sheets:
+        for table in sheet.tables:
+            table_is_portfolio = _norm(table.name) == "portfolio"
+            anchor_cells: list[tuple[int, int]] = []
+
+            if not table_is_portfolio:
+                for row in range(table.num_rows):
+                    for col in range(table.num_cols):
+                        if _norm(table.cell(row, col).value) == "portfolio":
+                            anchor_cells.append((row, col))
+
+            if not table_is_portfolio and not anchor_cells:
+                continue
+
+            for anchor_row, anchor_col in (anchor_cells or [(0, 0)]):
+                header = _find_header(
+                    table,
+                    start_row=anchor_row + (1 if anchor_cells else 0),
+                    min_col=anchor_col if anchor_cells else 0,
+                )
+                if header is None:
+                    continue
+                header_row, ticker_col, price_col = header
+                entries = _collect_entries(table, header_row, ticker_col)
+                if not entries:
+                    continue
+                blocks.append(
+                    PortfolioBlock(
+                        table=table,
+                        sheet_name=sheet.name,
+                        table_name=table.name,
+                        header_row=header_row,
+                        ticker_col=ticker_col,
+                        price_col=price_col,
+                        entries=entries,
+                    )
+                )
+
+    if not blocks:
+        raise RuntimeError(
+            "Portfolio table/block with Ticker and Price columns was not found in the document"
+        )
+    return blocks[0]
+
+
+def _fetch_json(url: str) -> Any:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=REQUEST_TIMEOUT, context=MOEX_SSL_CONTEXT
+        ) as response:
+            return json.load(response)
+    except urllib.error.URLError as exc:
+        if url.startswith("https://") and isinstance(exc.reason, ssl.SSLError):
+            http_url = "http://" + url[len("https://") :]
+            print(
+                "Warning: MOEX HTTPS certificate could not be verified; "
+                f"falling back to {http_url}",
+                file=sys.stderr,
+            )
+            return _fetch_json(http_url)
+        raise
+
+
+def _pick_price(last: Any, market: Any) -> float | None:
+    for value in (last, market):
+        if value is None:
+            continue
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            continue
+        if price > 0:
+            return price
+    return None
+
+
+def _parse_marketdata(payload: Any) -> dict[str, list[tuple[str, float]]]:
+    """Map SECID -> list of (BOARDID, price) from an ISS marketdata payload."""
+    section = (payload or {}).get("marketdata") or {}
+    columns = section.get("columns") or []
+    rows = section.get("data") or []
+    index = {name: i for i, name in enumerate(columns)}
+    if not rows or "SECID" not in index:
+        return {}
+
+    result: dict[str, list[tuple[str, float]]] = {}
+    for row in rows:
+        ticker = str(row[index["SECID"]]).strip().upper()
+        price = _pick_price(
+            row[index["LAST"]] if "LAST" in index else None,
+            row[index["MARKETPRICE"]] if "MARKETPRICE" in index else None,
+        )
+        if price is None:
+            continue
+        board = str(row[index["BOARDID"]]) if "BOARDID" in index else "TQBR"
+        result.setdefault(ticker, []).append((board, price))
+    return result
+
+
+def _preferred_price(candidates: list[tuple[str, float]]) -> float:
+    for board, price in candidates:
+        if board == "TQBR":
+            return price
+    return candidates[0][1]
+
+
+class MoexApiError(RuntimeError):
+    """Raised when the MOEX ISS API cannot provide market data."""
+
+
+def _request_marketdata(url: str) -> dict[str, list[tuple[str, float]]]:
+    try:
+        payload = _fetch_json(url)
+    except Exception as exc:
+        raise MoexApiError(f"MOEX API request failed: {exc}") from exc
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("marketdata"), dict):
+        raise MoexApiError("MOEX API returned an unexpected response")
+    section = payload["marketdata"]
+    if not isinstance(section.get("columns"), list) or not isinstance(
+        section.get("data"), list
+    ):
+        raise MoexApiError("MOEX API returned malformed marketdata")
+    return _parse_marketdata(payload)
+
+
+def fetch_moex_prices(tickers: list[str]) -> tuple[dict[str, float], list[str]]:
+    """Fetch prices for tickers from MOEX ISS. Returns (prices, unresolved)."""
+    unique = list(dict.fromkeys(tickers))
+    prices: dict[str, float] = {}
+    if not unique:
+        return prices, []
+
+    columns = "SECID,LAST,MARKETPRICE"
+    url = (
+        f"{MOEX_BASE}/iss/engines/stock/markets/shares/boards/TQBR/securities.json"
+        f"?iss.meta=off&iss.only=marketdata&marketdata.columns={columns}"
+    )
+    bulk = _request_marketdata(url)
+
+    missing: list[str] = []
+    for ticker in unique:
+        if ticker in bulk and bulk[ticker]:
+            prices[ticker] = _preferred_price(bulk[ticker])
+        else:
+            missing.append(ticker)
+
+    unresolved: list[str] = []
+    for ticker in missing:
+        fallback_url = (
+            f"{MOEX_BASE}/iss/engines/stock/markets/shares/securities/{ticker}.json"
+            f"?iss.meta=off&iss.only=marketdata"
+            f"&marketdata.columns=SECID,BOARDID,LAST,MARKETPRICE"
+        )
+        found = _request_marketdata(fallback_url)
+        if ticker in found and found[ticker]:
+            prices[ticker] = _preferred_price(found[ticker])
+        else:
+            unresolved.append(ticker)
+
+    return prices, unresolved
+
+
+def get_open_processes(path: Path) -> list[str]:
+    """Return names of processes that have the file open (checked with lsof)."""
+    try:
+        result = subprocess.run(
+            ["lsof", "-F", "c", "--", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("lsof is required to check whether files are open") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"lsof timed out while checking {path}") from exc
+
+    if result.returncode == 1:
+        return []
+    if result.returncode != 0:
+        error = result.stderr.strip() or f"lsof exited with code {result.returncode}"
+        raise RuntimeError(f"cannot check whether {path} is open: {error}")
+
+    processes: list[str] = []
+    for line in result.stdout.splitlines():
+        if line.startswith("c"):
+            name = line[1:].strip()
+            if name and name not in processes:
+                processes.append(name)
+    return processes
+
+
+def close_in_numbers(path: Path) -> None:
+    """Close the matching document in Apple Numbers, saving pending changes."""
+    script = """
+on run argv
+    set targetName to item 1 of argv
+    tell application "Numbers"
+        close every document whose name is targetName saving yes
+    end tell
+end run
+"""
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script, path.name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("osascript is required to close files in Numbers") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"timed out closing {path} in Numbers") from exc
+    if result.returncode != 0:
+        error = (
+            result.stderr.strip()
+            or result.stdout.strip()
+            or f"osascript exited with code {result.returncode}"
+        )
+        raise RuntimeError(f"failed to close {path} in Numbers: {error}")
+
+
+def ensure_file_closed(path: Path) -> None:
+    """Close the file in Numbers if it is open; error if another app holds it."""
+    open_processes = get_open_processes(path)
+    if not open_processes:
+        return
+    if "Numbers" not in open_processes:
+        apps = ", ".join(open_processes)
+        raise RuntimeError(
+            f"file is open in another application ({apps}), close it first: {path}"
+        )
+
+    print(f"File is open in Numbers, closing: {path}")
+    close_in_numbers(path)
+    for _ in range(10):
+        remaining = get_open_processes(path)
+        if not remaining:
+            return
+        time.sleep(0.2)
+
+    remaining = get_open_processes(path)
+    if remaining:
+        raise RuntimeError(
+            f"file is still open after closing in Numbers "
+            f"({', '.join(remaining)}): {path}"
+        )
+
+
+def copy_extended_attributes(src: Path, dst: Path) -> None:
+    """Copy macOS extended attributes (including FinderInfo) from src to dst."""
+    try:
+        listed = subprocess.run(
+            ["xattr", str(src)], capture_output=True, text=True, timeout=10
+        )
+    except FileNotFoundError:
+        return
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"timed out reading extended attributes of {src}") from exc
+
+    if listed.returncode != 0:
+        error = listed.stderr.strip() or f"xattr exited with code {listed.returncode}"
+        raise RuntimeError(f"cannot read extended attributes of {src}: {error}")
+
+    for name in listed.stdout.splitlines():
+        name = name.strip()
+        if not name:
+            continue
+        try:
+            value_result = subprocess.run(
+                ["xattr", "-px", name, str(src)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if value_result.returncode != 0:
+                error = (
+                    value_result.stderr.strip()
+                    or f"xattr exited with code {value_result.returncode}"
+                )
+                raise RuntimeError(
+                    f"cannot read extended attribute {name!r} of {src}: {error}"
+                )
+            hex_value = "".join(value_result.stdout.split())
+            write_result = subprocess.run(
+                ["xattr", "-wx", name, hex_value, str(dst)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if write_result.returncode != 0:
+                error = (
+                    write_result.stderr.strip()
+                    or f"xattr exited with code {write_result.returncode}"
+                )
+                raise RuntimeError(
+                    f"cannot copy extended attribute {name!r} to {dst}: {error}"
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"timed out copying extended attributes to {dst}") from exc
+
+
+def save_to_temp(
+    doc: Document,
+    path: Path,
+    expected: list[tuple[int, int, float]],
+) -> Path:
+    """Save the document to a verified temporary file next to the target."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    os.close(fd)
+    os.unlink(tmp_name)
+    tmp_path = Path(tmp_name)
+
+    try:
+        doc.save(tmp_path)
+
+        # Verify the rewritten document can be opened and contains new values.
+        check_doc = open_document(tmp_path)
+        check_block = find_portfolio_block(check_doc)
+        for row, price_col, expected_price in expected:
+            actual = check_block.table.cell(row, price_col).value
+            if actual is None or abs(float(actual) - expected_price) > 1e-6:
+                raise RuntimeError(
+                    f"Verification failed at row {row + 1}: "
+                    f"expected {expected_price}, got {actual!r}"
+                )
+
+        # Preserve permissions and extended attributes (FinderInfo stores the
+        # "hide extension" flag that makes Finder display "Black Pearl").
+        os.chmod(tmp_path, stat.S_IMODE(path.stat().st_mode))
+        copy_extended_attributes(path, tmp_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+    return tmp_path
+
+
+def resolve_existing_file(path: Path) -> Path:
+    """Resolve a configured path, trying with/without the .numbers suffix."""
+    if path.is_file():
+        return path
+    if path.suffix.lower() != ".numbers":
+        with_suffix = path.with_name(path.name + ".numbers")
+        if with_suffix.is_file():
+            return with_suffix
+    else:
+        without_suffix = path.with_suffix("")
+        if without_suffix.is_file():
+            return without_suffix
+    return path
+
+
+def load_config(config_path: Path) -> list[Path]:
+    """Read a JSON array of Numbers file paths from the config file."""
+    if not config_path.is_file():
+        raise FileNotFoundError(f"config file not found: {config_path}")
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in {config_path}: {exc}") from exc
+    if not isinstance(data, list) or not all(
+        isinstance(item, str) and item.strip() for item in data
+    ):
+        raise ValueError(
+            f"{config_path} must contain a JSON array of non-empty file paths"
+        )
+
+    base_dir = config_path.resolve().parent
+    files: list[Path] = []
+    for item in data:
+        candidate = Path(item).expanduser()
+        if not candidate.is_absolute():
+            candidate = base_dir / candidate
+        files.append(resolve_existing_file(candidate.resolve()))
+    return files
+
+
+@dataclass
+class PreparedFile:
+    path: Path
+    doc: Any
+    block: PortfolioBlock
+    updates: list[tuple[int, str, float, float | None]]
+    expected: list[tuple[int, int, float]]
+
+
+def portfolio_name(path: Path) -> str:
+    if path.name.lower().endswith(".numbers"):
+        return path.name[: -len(".numbers")]
+    return path.name
+
+
+def choose_files(files: list[Path]) -> list[Path]:
+    """Show a list of portfolios and return the selected files."""
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return _choose_files_numbered(files)
+
+    all_value = object()
+    choices = [
+        questionary.Choice(title=portfolio_name(path), value=path) for path in files
+    ]
+    choices.append(questionary.Choice(title="Все портфели", value=all_value))
+
+    try:
+        selected = questionary.select(
+            "Какой портфель обновить?",
+            choices=choices,
+            instruction="(↑/↓ — перемещение, Enter — выбор)",
+        ).ask()
+    except (KeyboardInterrupt, EOFError):
+        selected = None
+
+    if selected is None:
+        print("\nВыбор отменён.", file=sys.stderr)
+        raise SystemExit(1)
+    if selected is all_value:
+        return files
+    return [selected]
+
+
+def _choose_files_numbered(files: list[Path]) -> list[Path]:
+    """Numbered fallback for non-interactive terminals."""
+    print("\nДоступные портфели:")
+    for index, path in enumerate(files, start=1):
+        print(f"  {index}. {portfolio_name(path)}")
+    print("  0. Все портфели")
+
+    while True:
+        try:
+            answer = input("\nКакой портфель обновить? Введите номер (0 — все): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nВыбор отменён.", file=sys.stderr)
+            raise SystemExit(1)
+
+        if answer.lower() in {"0", "all", "a", "все", "всё"}:
+            return files
+        if answer.isdigit():
+            index = int(answer)
+            if 1 <= index <= len(files):
+                return [files[index - 1]]
+        print(f"Некорректный выбор: {answer!r}. Введите число от 0 до {len(files)}.")
+
+
+def main() -> int:
+    try:
+        files = load_config(DEFAULT_CONFIG)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if not files:
+        print(f"Error: no files listed in {DEFAULT_CONFIG}", file=sys.stderr)
+        return 2
+
+    files = choose_files(files)
+
+    # Phase 1: read and validate every document before fetching or writing.
+    plans: list[PreparedFile] = []
+    has_errors = False
+    for index, path in enumerate(files, start=1):
+        print(f"\n=== [{index}/{len(files)}] {path} ===")
+        if not path.is_file():
+            print(f"Error: file not found: {path}", file=sys.stderr)
+            has_errors = True
+            continue
+        try:
+            ensure_file_closed(path)
+            doc = open_document(path)
+            block = find_portfolio_block(doc)
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            has_errors = True
+            continue
+
+        print(
+            f"Found Portfolio block: sheet={block.sheet_name!r}, table={block.table_name!r}, "
+            f"header row={block.header_row + 1}, "
+            f"Ticker={_col_letter(block.ticker_col)}, Price={_col_letter(block.price_col)}"
+        )
+        plans.append(PreparedFile(path, doc, block, [], []))
+
+    if has_errors or len(plans) != len(files):
+        print("\nError: some files could not be read. No files were modified.", file=sys.stderr)
+        return 2
+
+    # Phase 2: fetch prices for all tickers; any API failure aborts everything.
+    all_tickers = [ticker for plan in plans for _, ticker in plan.block.entries]
+    try:
+        prices, unresolved = fetch_moex_prices(all_tickers)
+    except Exception as exc:
+        print(f"\nError: {exc}", file=sys.stderr)
+        print("No files were modified.", file=sys.stderr)
+        return 2
+
+    if unresolved:
+        print(
+            "\nError: no price found for: " + ", ".join(unresolved),
+            file=sys.stderr,
+        )
+        print("No files were modified.", file=sys.stderr)
+        return 1
+
+    # Build update plans and show the preview before touching any file.
+    for plan in plans:
+        block = plan.block
+        for row, ticker in block.entries:
+            old_raw = block.table.cell(row, block.price_col).value
+            old = float(old_raw) if isinstance(old_raw, (int, float)) else None
+            new_price = prices[ticker]
+            plan.updates.append((row, ticker, new_price, old))
+            plan.expected.append((row, block.price_col, new_price))
+
+        print(f"\n{plan.path}")
+        print(f"{'Ticker':<10} {'Old price':>12} {'New price':>12}")
+        for _, ticker, new_price, old in plan.updates:
+            old_text = (
+                f"{old:.4f}".rstrip("0").rstrip(".") if old is not None else "-"
+            )
+            print(f"{ticker:<10} {old_text:>12} {new_price:>12}")
+
+    # Phase 3: save every changed document to a verified temporary file first.
+    pending_replacements: list[tuple[Path, Path]] = []
+    try:
+        for plan in plans:
+            if not plan.expected:
+                continue
+            for row, _, new_price, _ in plan.updates:
+                plan.block.table.write(row, plan.block.price_col, new_price)
+            tmp_path = save_to_temp(plan.doc, plan.path, plan.expected)
+            pending_replacements.append((tmp_path, plan.path))
+    except Exception as exc:
+        for tmp_path, _ in pending_replacements:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        print(f"\nError saving files: {exc}", file=sys.stderr)
+        print("No files were modified.", file=sys.stderr)
+        return 2
+
+    # Phase 4: only after all files are verified, atomically replace originals.
+    try:
+        for tmp_path, target_path in pending_replacements:
+            os.replace(tmp_path, target_path)
+    except Exception as exc:
+        for tmp_path, _ in pending_replacements:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        print(f"\nError replacing files: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"\nUpdated {len(pending_replacements)} file(s).")
+    return 0
+
+
+def _col_letter(col: int) -> str:
+    letters = ""
+    col += 1
+    while col:
+        col, rem = divmod(col - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

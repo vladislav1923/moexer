@@ -1,0 +1,252 @@
+import hashlib
+from pathlib import Path
+from unittest import mock
+
+import pytest
+from numbers_parser import Document
+
+import update_prices as up
+
+
+class FakeCell:
+    def __init__(self, value=None):
+        self.value = value
+
+
+class FakeTable:
+    def __init__(self, rows, name="Table 1"):
+        self.name = name
+        self._cells = [[FakeCell(value) for value in row] for row in rows]
+        self.num_rows = len(rows)
+        self.num_cols = len(rows[0]) if rows else 0
+
+    def cell(self, row, col):
+        return self._cells[row][col]
+
+    def write(self, row, col, value):
+        self._cells[row][col].value = value
+
+
+class FakeSheet:
+    def __init__(self, name, tables):
+        self.name = name
+        self.tables = tables
+
+
+class FakeDocument:
+    def __init__(self, sheets):
+        self.sheets = sheets
+
+
+def make_fixture(path: Path) -> None:
+    doc = Document()
+    table = doc.sheets[0].tables[0]
+    table.name = "Portfolio"
+    table.write(0, 0, "Ticker")
+    table.write(0, 1, "Price")
+    table.write(1, 0, "GAZP")
+    table.write(1, 1, 0.0)
+    doc.save(path)
+
+
+def test_portfolio_name():
+    assert up.portfolio_name(Path("/x/Black Pearl.numbers")) == "Black Pearl"
+    assert up.portfolio_name(Path("/x/Black Pearl")) == "Black Pearl"
+
+
+def test_find_portfolio_block_inside_table():
+    rows = [
+        ["Title", "Portfolio", None, None],
+        ["Company", "Ticker", "Price, ₽", "Amount"],
+        ["Газпром", "GAZP", 100.0, 10],
+        ["Лукойл", "LKOH", 200.0, 20],
+        [None, None, None, None],
+    ]
+    table = FakeTable(rows, name="Main")
+    doc = FakeDocument([FakeSheet("Sheet 1", [table])])
+
+    block = up.find_portfolio_block(doc)
+
+    assert block.table is table
+    assert block.sheet_name == "Sheet 1"
+    assert block.header_row == 1
+    assert block.ticker_col == 1
+    assert block.price_col == 2
+    assert block.entries == [(2, "GAZP"), (3, "LKOH")]
+
+
+def test_find_portfolio_block_as_separate_table():
+    table = FakeTable(
+        [["Ticker", "Price"], ["AFLT", None], ["FLOT", None]], name="Portfolio"
+    )
+    doc = FakeDocument([FakeSheet("Sheet 1", [table])])
+
+    block = up.find_portfolio_block(doc)
+
+    assert block.entries == [(1, "AFLT"), (2, "FLOT")]
+    assert block.ticker_col == 0
+    assert block.price_col == 1
+
+
+def test_find_portfolio_block_not_found():
+    table = FakeTable([["Company", "Ticker"]], name="Other")
+    doc = FakeDocument([FakeSheet("Sheet 1", [table])])
+
+    with pytest.raises(RuntimeError):
+        up.find_portfolio_block(doc)
+
+
+def test_resolve_existing_file(tmp_path):
+    with_numbers = tmp_path / "port.numbers"
+    with_numbers.write_bytes(b"1")
+    assert up.resolve_existing_file(tmp_path / "port") == with_numbers
+    assert up.resolve_existing_file(with_numbers) == with_numbers
+
+    without_extension = tmp_path / "plain"
+    without_extension.write_bytes(b"1")
+    assert up.resolve_existing_file(without_extension) == without_extension
+    assert up.resolve_existing_file(tmp_path / "plain.numbers") == without_extension
+
+    missing = tmp_path / "missing"
+    assert up.resolve_existing_file(missing) == missing
+
+
+def test_load_config_errors_and_resolution(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        up.load_config(tmp_path / "missing.json")
+
+    config = tmp_path / "portfolios.json"
+    config.write_text("[]", encoding="utf-8")
+    assert up.load_config(config) == []
+
+    config.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError):
+        up.load_config(config)
+
+    (tmp_path / "port.numbers").write_bytes(b"1")
+    config.write_text('["port"]', encoding="utf-8")
+    assert up.load_config(config) == [tmp_path / "port.numbers"]
+
+
+def test_parse_marketdata_and_preferred_price():
+    payload = {
+        "marketdata": {
+            "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+            "data": [
+                ["GAZP", "TQBR", 90.1, 91.0],
+                ["NVTK", "TQBR", None, 909.0],
+                ["GAZP", "SPEQ", 88.0, 89.0],
+                ["BAD", "TQBR", None, 0],
+            ],
+        }
+    }
+    parsed = up._parse_marketdata(payload)
+
+    assert up._preferred_price(parsed["GAZP"]) == 90.1
+    assert parsed["NVTK"] == [("TQBR", 909.0)]
+    assert "BAD" not in parsed
+
+
+def test_fetch_moex_prices_with_fallback():
+    def fake_fetch(url):
+        if "boards/TQBR" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "LAST", "MARKETPRICE"],
+                    "data": [["GAZP", 90.1, 91.0]],
+                }
+            }
+        if "/securities/MTSS.json" in url:
+            return {
+                "marketdata": {
+                    "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                    "data": [["MTSS", "TQBR", 250.5, 251.0]],
+                }
+            }
+        return {
+            "marketdata": {
+                "columns": ["SECID", "BOARDID", "LAST", "MARKETPRICE"],
+                "data": [],
+            }
+        }
+
+    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = up.fetch_moex_prices(["GAZP", "MTSS", "NOPE"])
+
+    assert prices == {"GAZP": 90.1, "MTSS": 250.5}
+    assert unresolved == ["NOPE"]
+
+
+def test_fetch_moex_prices_api_error():
+    with mock.patch.object(up, "_fetch_json", side_effect=RuntimeError("network")):
+        with pytest.raises(up.MoexApiError):
+            up.fetch_moex_prices(["GAZP"])
+
+
+def test_choose_files_numbered_fallback():
+    files = [Path("/x/a.numbers"), Path("/x/b.numbers")]
+
+    with (
+        mock.patch.object(up.sys.stdin, "isatty", return_value=False),
+        mock.patch("builtins.input", side_effect=["bad", "2"]),
+    ):
+        assert up.choose_files(files) == [files[1]]
+
+    with (
+        mock.patch.object(up.sys.stdin, "isatty", return_value=False),
+        mock.patch("builtins.input", return_value="0"),
+    ):
+        assert up.choose_files(files) == files
+
+
+def test_main_updates_file(tmp_path):
+    target = tmp_path / "port.numbers"
+    make_fixture(target)
+    config = tmp_path / "portfolios.json"
+    config.write_text('["port.numbers"]', encoding="utf-8")
+
+    def fake_fetch(url):
+        return {
+            "marketdata": {
+                "columns": ["SECID", "LAST", "MARKETPRICE"],
+                "data": [["GAZP", 123.45, 120.0]],
+            }
+        }
+
+    with (
+        mock.patch.object(up, "DEFAULT_CONFIG", config),
+        mock.patch.object(up, "choose_files", side_effect=lambda files: files),
+        mock.patch.object(up, "ensure_file_closed"),
+        mock.patch.object(up, "_fetch_json", side_effect=fake_fetch),
+    ):
+        assert up.main() == 0
+
+    doc = up.open_document(target)
+    block = up.find_portfolio_block(doc)
+    assert block.table.cell(1, 1).value == pytest.approx(123.45)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "port.numbers",
+        "portfolios.json",
+    ]
+
+
+def test_main_api_error_does_not_modify_file(tmp_path):
+    target = tmp_path / "port.numbers"
+    make_fixture(target)
+    config = tmp_path / "portfolios.json"
+    config.write_text('["port.numbers"]', encoding="utf-8")
+    before = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    with (
+        mock.patch.object(up, "DEFAULT_CONFIG", config),
+        mock.patch.object(up, "choose_files", side_effect=lambda files: files),
+        mock.patch.object(up, "ensure_file_closed"),
+        mock.patch.object(up, "_fetch_json", side_effect=RuntimeError("network")),
+    ):
+        assert up.main() == 2
+
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "port.numbers",
+        "portfolios.json",
+    ]

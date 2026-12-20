@@ -1,0 +1,14 @@
+[project]
+name = "moexer"
+version = "0.1.0"
+description = "Update ticker prices in an Apple Numbers portfolio table from the Moscow Exchange ISS API"
+requires-python = ">=3.11"
+dependencies = [
+    "numbers-parser>=4.23",
+    "questionary>=2.1.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
