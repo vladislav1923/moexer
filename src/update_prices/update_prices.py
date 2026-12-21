@@ -780,14 +780,100 @@ def copy_extended_attributes(src: Path, dst: Path) -> None:
             raise RuntimeError(f"timed out copying extended attributes to {dst}") from exc
 
 
+def _applescript_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def recalculate_in_numbers(
+    path: Path,
+    sheet_name: str,
+    table_name: str,
+    updates: list[tuple[int, int, float]],
+) -> None:
+    """Open a Numbers file, touch updated cells to force recalculation, and save."""
+    if not updates:
+        return
+    target = str(path.resolve())
+    try:
+        opened = subprocess.run(
+            ["open", "-g", "-a", "Numbers", target],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("open is required to open files in Numbers") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"timed out opening {path} in Numbers") from exc
+    if opened.returncode != 0:
+        error = (
+            opened.stderr.strip()
+            or opened.stdout.strip()
+            or f"open exited with code {opened.returncode}"
+        )
+        raise RuntimeError(f"failed to open {path} in Numbers: {error}")
+
+    cell_updates = "\n".join(
+        f'            set value of cell "{_col_letter(col)}{row + 1}" to '
+        f'{f"{price:.10f}".rstrip("0").rstrip(".")}'
+        for row, col, price in updates
+    )
+    script = f"""
+on run argv
+    set targetPath to item 1 of argv
+    tell application "Numbers"
+        set targetDoc to missing value
+        repeat 100 times
+            repeat with d in documents
+                try
+                    if (POSIX path of (file of d as alias)) is targetPath then
+                        set targetDoc to d
+                        exit repeat
+                    end if
+                end try
+            end repeat
+            if targetDoc is not missing value then exit repeat
+            delay 0.1
+        end repeat
+        if targetDoc is missing value then error "document did not open in Numbers: " & targetPath
+        tell table {_applescript_string(table_name)} of sheet {_applescript_string(sheet_name)} of targetDoc
+{cell_updates}
+        end tell
+        delay 0.2
+        close targetDoc saving yes
+    end tell
+end run
+"""
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script, target],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("osascript is required to recalculate in Numbers") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"timed out recalculating {path} in Numbers") from exc
+    if result.returncode != 0:
+        error = (
+            result.stderr.strip()
+            or result.stdout.strip()
+            or f"osascript exited with code {result.returncode}"
+        )
+        raise RuntimeError(f"failed to recalculate {path} in Numbers: {error}")
+
+
 def save_to_temp(
     doc: Document,
     path: Path,
     expected: list[tuple[int, int, float]],
+    sheet_name: str,
+    table_name: str,
 ) -> Path:
     """Save the document to a verified temporary file next to the target."""
     fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+        prefix=f".{portfolio_name(path)}.", suffix=".numbers", dir=str(path.parent)
     )
     os.close(fd)
     os.unlink(tmp_name)
@@ -795,6 +881,11 @@ def save_to_temp(
 
     try:
         doc.save(tmp_path)
+
+        # numbers-parser writes cell values but leaves formula result caches
+        # untouched; reopen in Numbers, touch changed cells, and let Numbers
+        # recalculate dependent formulas (position value, totals, etc.).
+        recalculate_in_numbers(tmp_path, sheet_name, table_name, expected)
 
         # Verify the rewritten document can be opened and contains new values.
         check_doc = open_document(tmp_path)
@@ -1013,7 +1104,13 @@ def main() -> int:
                 continue
             for row, _, new_price, _ in plan.updates:
                 plan.block.table.write(row, plan.block.price_col, new_price)
-            tmp_path = save_to_temp(plan.doc, plan.path, plan.expected)
+            tmp_path = save_to_temp(
+                plan.doc,
+                plan.path,
+                plan.expected,
+                plan.block.sheet_name,
+                plan.block.table_name,
+            )
             pending_replacements.append((tmp_path, plan.path))
     except Exception as exc:
         for tmp_path, _ in pending_replacements:

@@ -465,10 +465,14 @@ def test_main_updates_file(tmp_path):
         mock.patch.object(up, "DEFAULT_CONFIG", config),
         mock.patch.object(up, "choose_files", side_effect=lambda files: files),
         mock.patch.object(up, "ensure_file_closed"),
+        mock.patch.object(up, "recalculate_in_numbers") as recalc,
         mock.patch.object(up, "_fetch_json", side_effect=fake_fetch),
     ):
         assert up.main() == 0
 
+    assert recalc.call_count == 1
+    args = recalc.call_args[0]
+    assert args[1:] == ("Sheet 1", "Portfolio", [(1, 1, 123.45)])
     doc = up.open_document(target)
     block = up.find_portfolio_block(doc)
     assert block.table.cell(1, 1).value == pytest.approx(123.45)
@@ -496,6 +500,7 @@ def test_main_rounds_price_to_two_decimals(tmp_path):
         mock.patch.object(up, "DEFAULT_CONFIG", config),
         mock.patch.object(up, "choose_files", side_effect=lambda files: files),
         mock.patch.object(up, "ensure_file_closed"),
+        mock.patch.object(up, "recalculate_in_numbers"),
         mock.patch.object(up, "_fetch_json", side_effect=fake_fetch),
     ):
         assert up.main() == 0
@@ -503,6 +508,28 @@ def test_main_rounds_price_to_two_decimals(tmp_path):
     doc = up.open_document(target)
     block = up.find_portfolio_block(doc)
     assert block.table.cell(1, 1).value == pytest.approx(123.46)
+
+
+def test_recalculate_in_numbers_touches_updated_cells(tmp_path):
+    path = tmp_path / "port.numbers"
+    path.write_bytes(b"x")
+
+    with mock.patch.object(up.subprocess, "run") as run:
+        run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+        up.recalculate_in_numbers(
+            path, "Sheet 1", "Club 100", [(8, 3, 12309.23), (11, 3, 8500.0)]
+        )
+
+    assert run.call_count == 2
+    open_args = run.call_args_list[0][0][0]
+    assert open_args[:4] == ["open", "-g", "-a", "Numbers"]
+    assert open_args[-1] == str(path.resolve())
+    osascript_args = run.call_args_list[1][0][0]
+    script = osascript_args[2]
+    assert 'tell table "Club 100" of sheet "Sheet 1"' in script
+    assert 'set value of cell "D9" to 12309.23' in script
+    assert 'set value of cell "D12" to 8500' in script
+    assert "close targetDoc saving yes" in script
 
 
 def test_main_api_error_does_not_modify_file(tmp_path):
