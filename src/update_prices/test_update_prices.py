@@ -5,7 +5,8 @@ from unittest import mock
 import pytest
 from numbers_parser import Document
 
-import update_prices as up
+import src.update_prices.update_prices as up
+from src.update_prices import api, cli, parser
 
 
 class FakeCell:
@@ -50,8 +51,8 @@ def make_fixture(path: Path) -> None:
 
 
 def test_portfolio_name():
-    assert up.portfolio_name(Path("/x/Black Pearl.numbers")) == "Black Pearl"
-    assert up.portfolio_name(Path("/x/Black Pearl")) == "Black Pearl"
+    assert parser.portfolio_name(Path("/x/Black Pearl.numbers")) == "Black Pearl"
+    assert parser.portfolio_name(Path("/x/Black Pearl")) == "Black Pearl"
 
 
 def test_find_portfolio_block_inside_table():
@@ -65,7 +66,7 @@ def test_find_portfolio_block_inside_table():
     table = FakeTable(rows, name="Main")
     doc = FakeDocument([FakeSheet("Sheet 1", [table])])
 
-    block = up.find_portfolio_block(doc)
+    block = parser.find_portfolio_block(doc)
 
     assert block.table is table
     assert block.sheet_name == "Sheet 1"
@@ -81,7 +82,7 @@ def test_find_portfolio_block_as_separate_table():
     )
     doc = FakeDocument([FakeSheet("Sheet 1", [table])])
 
-    block = up.find_portfolio_block(doc)
+    block = parser.find_portfolio_block(doc)
 
     assert block.entries == [(1, "AFLT"), (2, "FLOT")]
     assert block.ticker_col == 0
@@ -102,7 +103,7 @@ def test_find_portfolio_block_skips_section_headings():
     table = FakeTable(rows, name="Float And Fix")
     doc = FakeDocument([FakeSheet("Sheet 1", [table])])
 
-    block = up.find_portfolio_block(doc)
+    block = parser.find_portfolio_block(doc)
 
     assert block.header_row == 1
     assert block.ticker_col == 2
@@ -118,47 +119,47 @@ def test_find_portfolio_block_not_found():
     doc = FakeDocument([FakeSheet("Sheet 1", [table])])
 
     with pytest.raises(RuntimeError):
-        up.find_portfolio_block(doc)
+        parser.find_portfolio_block(doc)
 
 
 def test_resolve_existing_file(tmp_path):
     with_numbers = tmp_path / "port.numbers"
     with_numbers.write_bytes(b"1")
-    assert up.resolve_existing_file(tmp_path / "port") == with_numbers
-    assert up.resolve_existing_file(with_numbers) == with_numbers
+    assert parser.resolve_existing_file(tmp_path / "port") == with_numbers
+    assert parser.resolve_existing_file(with_numbers) == with_numbers
 
     without_extension = tmp_path / "plain"
     without_extension.write_bytes(b"1")
-    assert up.resolve_existing_file(without_extension) == without_extension
-    assert up.resolve_existing_file(tmp_path / "plain.numbers") == without_extension
+    assert parser.resolve_existing_file(without_extension) == without_extension
+    assert parser.resolve_existing_file(tmp_path / "plain.numbers") == without_extension
 
     missing = tmp_path / "missing"
-    assert up.resolve_existing_file(missing) == missing
+    assert parser.resolve_existing_file(missing) == missing
 
 
 def test_load_config_errors_and_resolution(tmp_path):
     with pytest.raises(FileNotFoundError):
-        up.load_config(tmp_path / "missing.json")
+        parser.load_config(tmp_path / "missing.json")
 
     config = tmp_path / "portfolios.json"
     config.write_text("[]", encoding="utf-8")
-    assert up.load_config(config) == []
+    assert parser.load_config(config) == []
 
     config.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError):
-        up.load_config(config)
+        parser.load_config(config)
 
     (tmp_path / "port.numbers").write_bytes(b"1")
     config.write_text('["port"]', encoding="utf-8")
-    assert up.load_config(config) == [tmp_path / "port.numbers"]
+    assert parser.load_config(config) == [tmp_path / "port.numbers"]
 
 
 def test_close_in_numbers_matches_by_full_path():
     path = Path("/Users/example/Docs/Club 100.numbers")
 
-    with mock.patch.object(up.subprocess, "run") as run:
+    with mock.patch.object(parser.subprocess, "run") as run:
         run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
-        up.close_in_numbers(path)
+        parser.close_in_numbers(path)
 
     args = run.call_args[0][0]
     assert args[0] == "osascript"
@@ -178,9 +179,9 @@ def test_parse_marketdata_and_preferred_price():
             ],
         }
     }
-    parsed = up._parse_marketdata(payload)
+    parsed = api._parse_marketdata(payload)
 
-    assert up._preferred_price(parsed["GAZP"]) == 90.1
+    assert api._preferred_price(parsed["GAZP"]) == 90.1
     assert parsed["NVTK"] == [("TQBR", 909.0)]
     assert "BAD" not in parsed
 
@@ -210,8 +211,8 @@ def test_fetch_moex_prices_with_fallback():
             }
         }
 
-    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
-        prices, unresolved = up.fetch_moex_prices(["GAZP", "MTSS", "NOPE"])
+    with mock.patch.object(api, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = api.fetch_moex_prices(["GAZP", "MTSS", "NOPE"])
 
     assert prices == {"GAZP": 90.1, "MTSS": 250.5}
     assert unresolved == ["NOPE"]
@@ -239,8 +240,8 @@ def test_fetch_moex_prices_bonds_converted_to_rubles():
             }
         raise AssertionError(f"unexpected URL: {url}")
 
-    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
-        prices, unresolved = up.fetch_moex_prices(["RU000A107W55"])
+    with mock.patch.object(api, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = api.fetch_moex_prices(["RU000A107W55"])
 
     assert unresolved == []
     assert prices == {"RU000A107W55": pytest.approx(998.2)}
@@ -275,8 +276,8 @@ def test_fetch_moex_prices_currency_bond_converted_via_fx():
             }
         raise AssertionError(f"unexpected URL: {url}")
 
-    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
-        prices, unresolved = up.fetch_moex_prices(["RU000A10B347"])
+    with mock.patch.object(api, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = api.fetch_moex_prices(["RU000A10B347"])
 
     assert unresolved == []
     assert prices == {"RU000A10B347": pytest.approx(5000.0)}
@@ -312,8 +313,8 @@ def test_fetch_moex_prices_bond_fallback():
             }
         raise AssertionError(f"unexpected URL: {url}")
 
-    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
-        prices, unresolved = up.fetch_moex_prices(["RU000A10FEB7"])
+    with mock.patch.object(api, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = api.fetch_moex_prices(["RU000A10FEB7"])
 
     assert unresolved == []
     assert prices == {"RU000A10FEB7": pytest.approx(990.1)}
@@ -377,8 +378,8 @@ def test_fetch_spb_prices_bonds_converted_to_rubles():
             }
         raise AssertionError(f"unexpected URL: {url}")
 
-    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
-        prices, unresolved = up.fetch_spb_prices(
+    with mock.patch.object(api, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = api.fetch_spb_prices(
             ["RU000A10C1S1", "RU000A10C6G5"]
         )
 
@@ -412,39 +413,39 @@ def test_fetch_spb_prices_matches_ticker_code():
             }
         raise AssertionError(f"unexpected URL: {url}")
 
-    with mock.patch.object(up, "_fetch_json", side_effect=fake_fetch):
-        prices, unresolved = up.fetch_spb_prices(["SIBN6P1"])
+    with mock.patch.object(api, "_fetch_json", side_effect=fake_fetch):
+        prices, unresolved = api.fetch_spb_prices(["SIBN6P1"])
 
     assert unresolved == []
     assert prices == {"SIBN6P1": pytest.approx(98.05)}
 
 
 def test_fetch_spb_prices_api_error():
-    with mock.patch.object(up, "_fetch_json", side_effect=RuntimeError("network")):
-        with pytest.raises(up.MoexApiError):
-            up.fetch_spb_prices(["SIBN6P1"])
+    with mock.patch.object(api, "_fetch_json", side_effect=RuntimeError("network")):
+        with pytest.raises(api.MoexApiError):
+            api.fetch_spb_prices(["SIBN6P1"])
 
 
 def test_fetch_moex_prices_api_error():
-    with mock.patch.object(up, "_fetch_json", side_effect=RuntimeError("network")):
-        with pytest.raises(up.MoexApiError):
-            up.fetch_moex_prices(["GAZP"])
+    with mock.patch.object(api, "_fetch_json", side_effect=RuntimeError("network")):
+        with pytest.raises(api.MoexApiError):
+            api.fetch_moex_prices(["GAZP"])
 
 
 def test_choose_files_numbered_fallback():
     files = [Path("/x/a.numbers"), Path("/x/b.numbers")]
 
     with (
-        mock.patch.object(up.sys.stdin, "isatty", return_value=False),
+        mock.patch.object(cli.sys.stdin, "isatty", return_value=False),
         mock.patch("builtins.input", side_effect=["bad", "2"]),
     ):
-        assert up.choose_files(files) == [files[1]]
+        assert cli.choose_files(files) == [files[1]]
 
     with (
-        mock.patch.object(up.sys.stdin, "isatty", return_value=False),
+        mock.patch.object(cli.sys.stdin, "isatty", return_value=False),
         mock.patch("builtins.input", return_value="0"),
     ):
-        assert up.choose_files(files) == files
+        assert cli.choose_files(files) == files
 
 
 def test_main_updates_file(tmp_path):
@@ -465,9 +466,9 @@ def test_main_updates_file(tmp_path):
         mock.patch.object(up, "DEFAULT_CONFIG", config),
         mock.patch.object(up, "choose_files", side_effect=lambda files: files),
         mock.patch.object(up, "ensure_file_closed"),
-        mock.patch.object(up, "recalculate_in_numbers") as recalc,
+        mock.patch.object(parser, "recalculate_in_numbers") as recalc,
         mock.patch.object(up, "open_in_numbers") as open_in_numbers,
-        mock.patch.object(up, "_fetch_json", side_effect=fake_fetch),
+        mock.patch.object(api, "_fetch_json", side_effect=fake_fetch),
     ):
         assert up.main() == 0
 
@@ -476,7 +477,7 @@ def test_main_updates_file(tmp_path):
     assert args[1:] == ("Sheet 1", "Portfolio", [(1, 1, 123.45)])
     open_in_numbers.assert_called_once_with(target)
     doc = up.open_document(target)
-    block = up.find_portfolio_block(doc)
+    block = parser.find_portfolio_block(doc)
     assert block.table.cell(1, 1).value == pytest.approx(123.45)
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "port.numbers",
@@ -502,14 +503,14 @@ def test_main_rounds_price_to_two_decimals(tmp_path):
         mock.patch.object(up, "DEFAULT_CONFIG", config),
         mock.patch.object(up, "choose_files", side_effect=lambda files: files),
         mock.patch.object(up, "ensure_file_closed"),
-        mock.patch.object(up, "recalculate_in_numbers"),
+        mock.patch.object(parser, "recalculate_in_numbers"),
         mock.patch.object(up, "open_in_numbers"),
-        mock.patch.object(up, "_fetch_json", side_effect=fake_fetch),
+        mock.patch.object(api, "_fetch_json", side_effect=fake_fetch),
     ):
         assert up.main() == 0
 
     doc = up.open_document(target)
-    block = up.find_portfolio_block(doc)
+    block = parser.find_portfolio_block(doc)
     assert block.table.cell(1, 1).value == pytest.approx(123.46)
 
 
@@ -523,12 +524,12 @@ def test_drop_inactive_currency_formats():
     number_cell._currency_format_id = 3
     number_cell._extra_bits = 0x3
     currency_cell = table.cell(0, 1)
-    currency_cell._type = up.CellType.CURRENCY
+    currency_cell._type = parser.CellType.CURRENCY
     currency_cell._num_format_id = 10
     currency_cell._currency_format_id = 3
     currency_cell._extra_bits = 0x802
 
-    up.drop_inactive_currency_formats(doc)
+    parser.drop_inactive_currency_formats(doc)
 
     assert number_cell._currency_format_id is None
     assert number_cell._num_format_id == 10
@@ -541,9 +542,9 @@ def test_open_in_numbers_opens_file_without_closing(tmp_path):
     path = tmp_path / "port.numbers"
     path.write_bytes(b"x")
 
-    with mock.patch.object(up.subprocess, "run") as run:
+    with mock.patch.object(parser.subprocess, "run") as run:
         run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
-        up.open_in_numbers(path)
+        parser.open_in_numbers(path)
 
     args = run.call_args[0][0]
     assert args == ["open", "-a", "Numbers", str(path.resolve())]
@@ -553,9 +554,9 @@ def test_recalculate_in_numbers_touches_updated_cells(tmp_path):
     path = tmp_path / "port.numbers"
     path.write_bytes(b"x")
 
-    with mock.patch.object(up.subprocess, "run") as run:
+    with mock.patch.object(parser.subprocess, "run") as run:
         run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
-        up.recalculate_in_numbers(
+        parser.recalculate_in_numbers(
             path, "Sheet 1", "Club 100", [(8, 3, 12309.23), (11, 3, 8500.0)]
         )
 
@@ -582,7 +583,7 @@ def test_main_api_error_does_not_modify_file(tmp_path):
         mock.patch.object(up, "DEFAULT_CONFIG", config),
         mock.patch.object(up, "choose_files", side_effect=lambda files: files),
         mock.patch.object(up, "ensure_file_closed"),
-        mock.patch.object(up, "_fetch_json", side_effect=RuntimeError("network")),
+        mock.patch.object(api, "_fetch_json", side_effect=RuntimeError("network")),
     ):
         assert up.main() == 2
 
