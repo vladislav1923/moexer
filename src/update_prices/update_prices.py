@@ -29,6 +29,7 @@ from typing import Any
 import questionary
 import truststore
 from numbers_parser import Document
+from numbers_parser.constants import CellType
 from numbers_parser.containers import ObjectStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -886,6 +887,28 @@ end run
         raise RuntimeError(f"failed to recalculate {path} in Numbers: {error}")
 
 
+def drop_inactive_currency_formats(doc: Document) -> None:
+    """Drop hidden currency formats from cells actively formatted as numbers.
+
+    Cell storage can retain a currency format id alongside an active number
+    format. numbers-parser marks the cell as currency again when saving, and
+    Numbers then converts recalculated formulas (e.g. integer "Adjust Amount")
+    to rubles. Removing the inactive currency format prevents that.
+    """
+    for sheet in doc.sheets:
+        for table in sheet.tables:
+            for row in range(table.num_rows):
+                for col in range(table.num_cols):
+                    cell = table.cell(row, col)
+                    if (
+                        getattr(cell, "_type", None) == CellType.NUMBER
+                        and getattr(cell, "_num_format_id", None) is not None
+                        and getattr(cell, "_currency_format_id", None) is not None
+                    ):
+                        cell._currency_format_id = None
+                        cell._extra_bits = getattr(cell, "_extra_bits", 0) & ~0x2 & ~0x800
+
+
 def save_to_temp(
     doc: Document,
     path: Path,
@@ -902,6 +925,7 @@ def save_to_temp(
     tmp_path = Path(tmp_name)
 
     try:
+        drop_inactive_currency_formats(doc)
         doc.save(tmp_path)
 
         # numbers-parser writes cell values but leaves formula result caches

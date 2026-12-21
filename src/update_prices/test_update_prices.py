@@ -513,6 +513,30 @@ def test_main_rounds_price_to_two_decimals(tmp_path):
     assert block.table.cell(1, 1).value == pytest.approx(123.46)
 
 
+def test_drop_inactive_currency_formats():
+    doc = Document()
+    table = doc.sheets[0].tables[0]
+    table.write(0, 0, 1)
+    table.write(0, 1, 2)
+    number_cell = table.cell(0, 0)
+    number_cell._num_format_id = 10
+    number_cell._currency_format_id = 3
+    number_cell._extra_bits = 0x3
+    currency_cell = table.cell(0, 1)
+    currency_cell._type = up.CellType.CURRENCY
+    currency_cell._num_format_id = 10
+    currency_cell._currency_format_id = 3
+    currency_cell._extra_bits = 0x802
+
+    up.drop_inactive_currency_formats(doc)
+
+    assert number_cell._currency_format_id is None
+    assert number_cell._num_format_id == 10
+    assert number_cell._extra_bits == 0x1
+    assert currency_cell._currency_format_id == 3
+    assert currency_cell._extra_bits == 0x802
+
+
 def test_open_in_numbers_opens_file_without_closing(tmp_path):
     path = tmp_path / "port.numbers"
     path.write_bytes(b"x")
