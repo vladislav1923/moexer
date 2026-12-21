@@ -780,6 +780,28 @@ def copy_extended_attributes(src: Path, dst: Path) -> None:
             raise RuntimeError(f"timed out copying extended attributes to {dst}") from exc
 
 
+def open_in_numbers(path: Path) -> None:
+    """Open a document in Numbers and leave it open."""
+    try:
+        result = subprocess.run(
+            ["open", "-a", "Numbers", str(path.resolve())],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("open is required to open files in Numbers") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"timed out opening {path} in Numbers") from exc
+    if result.returncode != 0:
+        error = (
+            result.stderr.strip()
+            or result.stdout.strip()
+            or f"open exited with code {result.returncode}"
+        )
+        raise RuntimeError(f"failed to open {path} in Numbers: {error}")
+
+
 def _applescript_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -1130,6 +1152,13 @@ def main() -> int:
                 tmp_path.unlink()
         print(f"\nError replacing files: {exc}", file=sys.stderr)
         return 2
+
+    # Phase 5: leave the updated portfolio open in Numbers for review.
+    for _, target_path in pending_replacements:
+        try:
+            open_in_numbers(target_path)
+        except Exception as exc:
+            print(f"Warning: {exc}", file=sys.stderr)
 
     print(f"\nUpdated {len(pending_replacements)} file(s).")
     return 0

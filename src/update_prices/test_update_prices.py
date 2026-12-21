@@ -466,6 +466,7 @@ def test_main_updates_file(tmp_path):
         mock.patch.object(up, "choose_files", side_effect=lambda files: files),
         mock.patch.object(up, "ensure_file_closed"),
         mock.patch.object(up, "recalculate_in_numbers") as recalc,
+        mock.patch.object(up, "open_in_numbers") as open_in_numbers,
         mock.patch.object(up, "_fetch_json", side_effect=fake_fetch),
     ):
         assert up.main() == 0
@@ -473,6 +474,7 @@ def test_main_updates_file(tmp_path):
     assert recalc.call_count == 1
     args = recalc.call_args[0]
     assert args[1:] == ("Sheet 1", "Portfolio", [(1, 1, 123.45)])
+    open_in_numbers.assert_called_once_with(target)
     doc = up.open_document(target)
     block = up.find_portfolio_block(doc)
     assert block.table.cell(1, 1).value == pytest.approx(123.45)
@@ -501,6 +503,7 @@ def test_main_rounds_price_to_two_decimals(tmp_path):
         mock.patch.object(up, "choose_files", side_effect=lambda files: files),
         mock.patch.object(up, "ensure_file_closed"),
         mock.patch.object(up, "recalculate_in_numbers"),
+        mock.patch.object(up, "open_in_numbers"),
         mock.patch.object(up, "_fetch_json", side_effect=fake_fetch),
     ):
         assert up.main() == 0
@@ -508,6 +511,18 @@ def test_main_rounds_price_to_two_decimals(tmp_path):
     doc = up.open_document(target)
     block = up.find_portfolio_block(doc)
     assert block.table.cell(1, 1).value == pytest.approx(123.46)
+
+
+def test_open_in_numbers_opens_file_without_closing(tmp_path):
+    path = tmp_path / "port.numbers"
+    path.write_bytes(b"x")
+
+    with mock.patch.object(up.subprocess, "run") as run:
+        run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+        up.open_in_numbers(path)
+
+    args = run.call_args[0][0]
+    assert args == ["open", "-a", "Numbers", str(path.resolve())]
 
 
 def test_recalculate_in_numbers_touches_updated_cells(tmp_path):
